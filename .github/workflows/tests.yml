@@ -15,6 +15,7 @@ on:
       - 'coach_overlay_app.py'
       - 'gto_engine.py'
       - 'tools/auto_calibrate_folder.py'
+      - 'tools/auto_train_from_media.py'
       - 'tools/import_pokerstars_deck.py'
       - 'tools/merge_templates.py'
       - '.github/workflows/tests.yml'
@@ -31,6 +32,7 @@ on:
       - 'coach_overlay_app.py'
       - 'gto_engine.py'
       - 'tools/auto_calibrate_folder.py'
+      - 'tools/auto_train_from_media.py'
       - 'tools/import_pokerstars_deck.py'
       - 'tools/merge_templates.py'
   workflow_dispatch:
@@ -44,8 +46,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install test deps
-        # The poker engine is pure-stdlib; only numpy (vectorised equity) and
-        # pytest are needed for the test-suite. No torch / heavy vision deps.
-        run: pip install numpy pytest
+        # Pure-NumPy vision + engine tests (pillow decodes calibration_test.png; no torch/cv2/easyocr).
+        run: pip install numpy pillow pytest
       - name: Run engine test-suite
         run: python -m pytest tests/ -q

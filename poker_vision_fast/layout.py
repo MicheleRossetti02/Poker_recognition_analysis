@@ -100,9 +100,9 @@ class TableLayout:
     action_raise_roi: NormalizedROI
     dealer_seat_rois: list[NormalizedROI] = field(default_factory=list)
     rival_cards_rois: list[NormalizedROI] = field(default_factory=list)
-    # Relative sub-crops inside a card slot for rank glyph and suit icon.
-    rank_sub: tuple[float, float, float, float] = (0.06, 0.06, 0.36, 0.45)
-    suit_sub: tuple[float, float, float, float] = (0.06, 0.50, 0.36, 0.38)
+    # Relative sub-crops inside the width-anchored top-left card index region.
+    rank_sub: tuple[float, float, float, float] = (0.01, 0.03, 0.39, 0.50)
+    suit_sub: tuple[float, float, float, float] = (0.01, 0.49, 0.38, 0.46)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -143,8 +143,8 @@ class TableLayout:
             rival_cards_rois=[
                 NormalizedROI.from_dict(r) for r in data.get("rival_cards_rois", [])
             ],
-            rank_sub=tuple(float(v) for v in data.get("rank_sub", (0.06, 0.06, 0.36, 0.45))),
-            suit_sub=tuple(float(v) for v in data.get("suit_sub", (0.06, 0.50, 0.36, 0.38))),
+            rank_sub=tuple(float(v) for v in data.get("rank_sub", (0.01, 0.03, 0.39, 0.50))),
+            suit_sub=tuple(float(v) for v in data.get("suit_sub", (0.01, 0.49, 0.38, 0.46))),
         )
 
     def save(self, path: Path = DEFAULT_LAYOUT_PATH) -> Path:
@@ -170,9 +170,9 @@ class TableLayout:
 def default_pokerstars_layout(four_color_deck: bool = True) -> TableLayout:
     """Default normalized layout for PokerStars IT 6-max Mercury/Aurora theme.
 
-    Calibrated empirically against `calibration_test.png` and the 3,267-frame
-    PokerStars label set. Fine-tune once with `live_fast.py --calibrate` if
-    your PokerStars theme/window chrome differs slightly.
+    Calibrated empirically against `calibration_test.png` and real PokerStars
+    Mercury/Carbon 6-max tables. Fine-tune once with `live_fast.py --calibrate-image`
+    if your PokerStars theme/window chrome differs slightly.
     """
     return TableLayout(
         name="pokerstars_it_6max",
@@ -184,16 +184,18 @@ def default_pokerstars_layout(four_color_deck: bool = True) -> TableLayout:
             NormalizedROI(0.432, 0.638, 0.062, 0.072),
             NormalizedROI(0.498, 0.638, 0.062, 0.072),
         ],
-        # Board cards: 5 evenly spaced slots in center band
+        # Board cards: 5 evenly spaced slots in center band with generous top margin
+        # so trim_card_slot_to_face snaps cleanly onto the white card paper edge
+        # while staying strictly disjoint from pot_roi above.
         board_cards=[
-            NormalizedROI(0.328, 0.382, 0.062, 0.118),
-            NormalizedROI(0.397, 0.382, 0.062, 0.118),
-            NormalizedROI(0.466, 0.382, 0.062, 0.118),
-            NormalizedROI(0.535, 0.382, 0.062, 0.118),
-            NormalizedROI(0.604, 0.382, 0.062, 0.118),
+            NormalizedROI(0.326, 0.358, 0.064, 0.135),
+            NormalizedROI(0.3932, 0.358, 0.064, 0.135),
+            NormalizedROI(0.4604, 0.358, 0.064, 0.135),
+            NormalizedROI(0.5276, 0.358, 0.064, 0.135),
+            NormalizedROI(0.5948, 0.358, 0.064, 0.135),
         ],
-        # "Piatto: X,X BB" centered above the board
-        pot_roi=NormalizedROI(0.410, 0.315, 0.180, 0.048),
+        # "Piatto: X,X BB" centered above the board (strictly above board_cards y=0.358)
+        pot_roi=NormalizedROI(0.410, 0.312, 0.180, 0.042),
         # Hero stack ("56,1 BB") below hero nickname
         hero_stack_roi=NormalizedROI(0.445, 0.742, 0.145, 0.048),
         # Bottom-right action buttons (Fold | Check/Chiama X BB | Punta/Rilancia)

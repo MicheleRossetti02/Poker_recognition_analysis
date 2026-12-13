@@ -17,8 +17,8 @@ RANKS = ("2", "3", "4", "5", "6", "7", "8", "9", "T", "J", "Q", "K", "A")
 SUITS = ("s", "h", "d", "c")
 RANK_SHAPE = (22, 16)  # (H, W) canonical normalized glyph mask
 SUIT_SHAPE = (16, 16)  # (H, W) canonical suit icon mask
-DEFAULT_RANK_SUB = (0.06, 0.06, 0.36, 0.45)
-DEFAULT_SUIT_SUB = (0.06, 0.50, 0.36, 0.38)
+DEFAULT_RANK_SUB = (0.01, 0.03, 0.39, 0.50)
+DEFAULT_SUIT_SUB = (0.01, 0.49, 0.38, 0.46)
 MAX_SAMPLE_COUNT = 25
 DEFAULT_TEMPLATE_PATH = Path.home() / ".poker_fast_templates.npz"
 
@@ -114,13 +114,13 @@ def _normalize_vector(mat: np.ndarray) -> np.ndarray:
 
 def trim_card_slot_to_face(
     slot_rgb: np.ndarray,
-    max_trim_frac: float = 0.15,
+    max_trim_frac: float = 0.32,
     white_thresh: int = 195,
     edge_white_frac: float = 0.35,
 ) -> np.ndarray:
     """Snap a card slot crop inward onto the white card paper (<0.04 ms/card).
 
-    Scans inward up to `max_trim_frac` (default 15%) on all 4 sides, stripping
+    Scans inward up to `max_trim_frac` (default 32%) on all 4 sides, stripping
     dark felt margins, card shadows, and bottom nameplate borders so relative
     `rank_sub` and `suit_sub` coordinates stay locked to the actual card face.
     """
@@ -171,6 +171,22 @@ def trim_card_slot_to_face(
     if top == 0 and bot == h and left == 0 and right == w:
         return slot_rgb
     return slot_rgb[top:bot, left:right]
+
+
+def card_index_region(face_rgb: np.ndarray, height_to_width: float = 0.88) -> np.ndarray:
+    """Anchor vertical corner-index coordinates to card width (Hero vs Board invariant).
+
+    Hero cards are clipped at the bottom by the player nameplate (`h ~ 0.85 * w`)
+    while Board cards are full-height (`h ~ 1.40 * w`), yet the top-left rank+suit
+    corner always occupies the same physical fraction of card width `w`. Capping
+    the vertical reference slice to `min(h, round(w * height_to_width))` guarantees
+    identical `rank_sub` and `suit_sub` framing on both Hero and Board cards.
+    """
+    if face_rgb.ndim < 2 or face_rgb.size == 0:
+        return face_rgb
+    h, w = face_rgb.shape[:2]
+    h_eff = min(h, max(16, int(round(w * height_to_width))))
+    return face_rgb[:h_eff, :]
 
 
 def _connected_components_8(binary: np.ndarray) -> list[tuple[int, int, int, int, int, list[tuple[int, int]]]]:
@@ -243,14 +259,19 @@ def extract_glyph_mask(
     if rgb_crop.size == 0 or rgb_crop.shape[0] < 4 or rgb_crop.shape[1] < 4:
         return None, 0.0
     h, w = rgb_crop.shape[:2]
-    lum = _luminance(rgb_crop)
-    bg = float(np.percentile(lum, 90))
+    # Color-invariant ink channel: min(R, G, B) stays ~255 on white card paper
+    # while dropping near 0 on black spades, red hearts, green clubs, AND blue diamonds.
+    if rgb_crop.ndim == 3 and rgb_crop.shape[2] >= 3:
+        val = rgb_crop[:, :, :3].min(axis=2).astype(np.float32)
+    else:
+        val = rgb_crop.astype(np.float32)
+    bg = float(np.percentile(val, 90))
     if bg < 145.0:
         return None, 0.0
 
     # Soft ink strength in [0, 1] relative to local white card paper.
-    ink = np.clip((bg - lum) / max(bg - 60.0, 40.0), 0.0, 1.0)
-    binary = ink >= 0.32
+    ink = np.clip((bg - val) / max(bg - 45.0, 40.0), 0.0, 1.0)
+    binary = ink >= 0.30
     if int(binary.sum()) < 4:
         return None, 0.0
 
@@ -465,16 +486,16 @@ class TemplateBank:
         self._rank_matrix = np.stack(rows, axis=0)
 
     def rank_source(self, rank: str) -> str:
-        """Return template provenance ('starter', 'calibrated', or '')."""
+        """Return template provenance ('starter', 'pretrained', 'calibrated', or '')."""
         return self._rank_sources.get(rank.upper(), "")
 
     def rank_count(self, rank: str) -> int:
-        """Return number of real samples averaged into this rank template (0 for starter)."""
+        """Return number of real samples averaged into this rank template (0 for starter/pretrained)."""
         return int(self._rank_counts.get(rank.upper(), 0))
 
     @property
     def calibrated_rank_count(self) -> int:
-        """Number of ranks calibrated from real client pixels."""
+        """Number of ranks calibrated from real local client pixels."""
         return sum(
             1
             for r in RANKS
@@ -484,8 +505,17 @@ class TemplateBank:
         )
 
     @property
+    def pretrained_rank_count(self) -> int:
+        """Number of ranks loaded from bundled real-deck pretrained profiles."""
+        return sum(
+            1
+            for r in RANKS
+            if r in self.rank_templates and self._rank_sources.get(r) == "pretrained"
+        )
+
+    @property
     def starter_rank_count(self) -> int:
-        """Number of ranks currently using starter synthetic templates."""
+        """Number of ranks currently using synthetic starter templates."""
         return sum(
             1
             for r in RANKS
@@ -502,10 +532,13 @@ class TemplateBank:
         r = rank.upper()
         if r not in RANKS:
             raise ValueError(f"Invalid rank: {rank}")
-        src = "starter" if source == "starter" else "calibrated"
+        if source in ("starter", "pretrained"):
+            src = source
+        else:
+            src = "calibrated"
         if count is None:
-            cnt = 0 if src == "starter" else 1
-        elif src == "starter":
+            cnt = 0 if src in ("starter", "pretrained") else 1
+        elif src in ("starter", "pretrained"):
             cnt = 0
         else:
             cnt = max(1, min(MAX_SAMPLE_COUNT, int(count)))
@@ -519,9 +552,9 @@ class TemplateBank:
     def add_rank_mask(self, rank: str, mask: np.ndarray) -> bool:
         """Update rank template from an already-extracted normalized glyph mask.
 
-        If the current template is a starter (`source == 'starter'` or `count == 0`),
-        replaces it cleanly (`source='calibrated'`, `count=1`) instead of blending
-        50/50 with synthetic starter pixels.
+        If the current template is a starter or pretrained baseline (`count == 0`),
+        replaces it cleanly (`source='calibrated'`, `count=1`) with the exact local
+        client pixels instead of blending them together.
         """
         r = rank.upper()
         if r not in RANKS:
@@ -532,7 +565,7 @@ class TemplateBank:
 
         n = self._rank_counts.get(r, 0)
         src = self._rank_sources.get(r, "")
-        if src == "starter" or n <= 0 or r not in self.rank_templates:
+        if src in ("starter", "pretrained") or n <= 0 or r not in self.rank_templates:
             self.rank_templates[r] = resized
             self._rank_sources[r] = "calibrated"
             self._rank_counts[r] = 1
@@ -561,8 +594,8 @@ class TemplateBank:
         s = suit.lower()
         if s not in SUITS:
             raise ValueError(f"Invalid suit: {suit}")
-        src = "starter" if source == "starter" else "calibrated"
-        cnt = 0 if src == "starter" else max(1, min(MAX_SAMPLE_COUNT, int(count or 1)))
+        src = source if source in ("starter", "pretrained") else "calibrated"
+        cnt = 0 if src in ("starter", "pretrained") else max(1, min(MAX_SAMPLE_COUNT, int(count or 1)))
         resized = _resize_bilinear(mask.astype(np.float32), SUIT_SHAPE[0], SUIT_SHAPE[1])
         self.suit_templates[s] = resized
         self._suit_sources[s] = src
@@ -578,7 +611,7 @@ class TemplateBank:
             return False
         n = self._suit_counts.get(s, 0)
         src = self._suit_sources.get(s, "")
-        if src == "starter" or n <= 0 or s not in self.suit_templates:
+        if src in ("starter", "pretrained") or n <= 0 or s not in self.suit_templates:
             self.suit_templates[s] = resized
             self._suit_sources[s] = "calibrated"
             self._suit_counts[s] = 1
@@ -768,14 +801,15 @@ class DeterministicCardReader:
             }
 
         face = trim_card_slot_to_face(rgb)
+        index_box = card_index_region(face)
         white_face = (
             (face[:, :, 0] >= 200)
             & (face[:, :, 1] >= 200)
             & (face[:, :, 2] >= 200)
         )
         face_white_ratio = float(white_face.mean())
-        rank_crop = _subcrop(face, self.rank_sub)
-        suit_crop = _subcrop(face, self.suit_sub)
+        rank_crop = _subcrop(index_box, self.rank_sub)
+        suit_crop = _subcrop(index_box, self.suit_sub)
         bg_lum = float(np.percentile(_luminance(rank_crop), 90)) if rank_crop.size else 0.0
         rank_mask, rank_ink_ratio = extract_glyph_mask(rank_crop, RANK_SHAPE)
         suit_mask, _ = extract_glyph_mask(suit_crop, SUIT_SHAPE)
@@ -814,8 +848,9 @@ class DeterministicCardReader:
             return CardRead(None, present=False, valid=False, reason="empty_slot")
 
         face = trim_card_slot_to_face(rgb)
-        rank_crop = _subcrop(face, self.rank_sub)
-        suit_crop = _subcrop(face, self.suit_sub)
+        index_box = card_index_region(face)
+        rank_crop = _subcrop(index_box, self.rank_sub)
+        suit_crop = _subcrop(index_box, self.suit_sub)
 
         rank_mask, _ = extract_glyph_mask(rank_crop, RANK_SHAPE)
         if rank_mask is None:
@@ -891,6 +926,7 @@ class DeterministicCardReader:
             return False
         rgb = _to_rgb(slot_img, bgr=bgr)
         face = trim_card_slot_to_face(rgb)
-        rank_ok = self.bank.add_rank_sample(rank, _subcrop(face, self.rank_sub))
-        self.bank.add_suit_sample(suit, _subcrop(face, self.suit_sub))
+        index_box = card_index_region(face)
+        rank_ok = self.bank.add_rank_sample(rank, _subcrop(index_box, self.rank_sub))
+        self.bank.add_suit_sample(suit, _subcrop(index_box, self.suit_sub))
         return rank_ok

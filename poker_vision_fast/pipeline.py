@@ -20,6 +20,7 @@ from .card_reader import (
     TemplateBank,
     _to_rgb,
 )
+from .deck_profiles import DeckProfileRegistry
 from .digit_reader import (
     DEFAULT_DIGIT_TEMPLATE_PATH,
     ActionButtonReader,
@@ -62,6 +63,7 @@ class FastLivePipeline:
         template_path: Path = DEFAULT_TEMPLATE_PATH,
         digit_template_path: Path = DEFAULT_DIGIT_TEMPLATE_PATH,
         use_starter_templates: bool = True,
+        auto_deck_select: bool = True,
     ):
         self._base_layout = layout or default_pokerstars_layout()
         self.layout = self._base_layout
@@ -83,6 +85,17 @@ class FastLivePipeline:
             four_color_deck=self.layout.four_color_deck,
             rank_sub=self.layout.rank_sub,
             suit_sub=self.layout.suit_sub,
+        )
+
+        # Day-0 automatic pretrained PokerStars deck selector (<0.5 ms, runs once
+        # when completely uncalibrated and >=2 live cards become visible).
+        self.auto_deck_select_enabled = bool(
+            auto_deck_select and self.use_starter_templates and self.bank.calibrated_rank_count == 0
+        )
+        self._deck_registry: DeckProfileRegistry | None = None
+        self._deck_selected: bool = not self.auto_deck_select_enabled
+        self.active_deck_profile: str = (
+            "local" if self.bank.calibrated_rank_count > 0 else "starter"
         )
 
         if numeric_reader is not None:
@@ -147,6 +160,34 @@ class FastLivePipeline:
         self._total_frames: int = 0
         self._skipped_frames: int = 0
 
+    def _maybe_select_pretrained_deck(self, frame_rgb: np.ndarray) -> None:
+        """Auto-pick the best matching bundled/user PokerStars deck once cards appear."""
+        if self._deck_selected or not self.auto_deck_select_enabled:
+            return
+        crops: list[np.ndarray] = []
+        for roi in (*self.layout.hero_cards, *self.layout.board_cards):
+            crop = roi.crop(frame_rgb)
+            if self.card_reader.is_card_present(crop):
+                crops.append(crop)
+        if len(crops) < 2:
+            return
+        if self._deck_registry is None:
+            self._deck_registry = DeckProfileRegistry()
+            self._deck_registry.load_all(include_starter=True, include_pretrained=True)
+        name, best_bank, score = self._deck_registry.select_best_profile(
+            crops, rank_sub=self.layout.rank_sub, min_score=0.76
+        )
+        self._deck_selected = True
+        if name != "starter" and score >= 0.76:
+            # Copy pretrained masks into `self.bank` so any shared references stay valid.
+            for r, mat in best_bank.rank_templates.items():
+                self.bank.set_rank_template(
+                    r, mat, source=best_bank.rank_source(r), count=best_bank.rank_count(r)
+                )
+            for s, mat in best_bank.suit_templates.items():
+                self.bank.set_suit_template(s, mat, source="pretrained", count=0)
+            self.active_deck_profile = name
+
     def reset(self) -> None:
         self.dirty_gate.reset()
         self._last_advice = None
@@ -185,6 +226,7 @@ class FastLivePipeline:
             "starter_ranks": self.bank.starter_rank_count,
             "hands_matched": hands_matched,
             "alignment_method": alignment_method,
+            "deck_profile": self.active_deck_profile,
         }
 
     def process_frame(self, frame: np.ndarray, bgr: bool = False, force: bool = False) -> LiveAdvice:
@@ -232,6 +274,9 @@ class FastLivePipeline:
             self._latencies_ms.append(dt_ms)
             self._last_advice.latency_ms = round(dt_ms, 2)
             return self._last_advice
+
+        if not self._deck_selected and (force or dirty.hero or dirty.board):
+            self._maybe_select_pretrained_deck(_to_rgb(frame, bgr=bgr))
 
         if force or dirty.hero:
             self._last_hero_reads = [

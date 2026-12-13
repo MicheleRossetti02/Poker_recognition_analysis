@@ -455,6 +455,7 @@ def main() -> None:
     parser.add_argument("--no-auto-align", action="store_true", help="Disable automatic ROI alignment on startup/resize")
     parser.add_argument("--no-auto-calibrate", action="store_true", help="Disable live zero-label HH auto-calibration")
     parser.add_argument("--import-folder", default=None, help="Bulk auto-calibrate card templates from a folder of raw screenshots")
+    parser.add_argument("--train-media", default=None, help="Auto-train templates from a local video (.mp4/.mkv/.gif), folder, or YouTube/Twitch URL")
     parser.add_argument("--import-gx", action="store_true", help="Auto-import official local PokerStars GX deck assets")
     parser.add_argument("--remap", default="", help="Instant fixup mapping for --import-folder cache, e.g. '3=Q,7=K'")
     parser.add_argument("--multi", action="store_true", help="Launch minimalist per-table multi-overlay HUD for simultaneous tournaments")
@@ -473,6 +474,24 @@ def main() -> None:
         from tools.import_pokerstars_deck import main as import_gx_main
 
         raise SystemExit(import_gx_main([]))
+
+    if args.train_media:
+        from tools.auto_train_from_media import main as train_media_main
+
+        media_argv: list[str] = []
+        src = str(args.train_media).strip()
+        if src.startswith(("http://", "https://")):
+            media_argv.extend(["--url", src])
+        else:
+            media_argv.append(src)
+        media_argv.extend(["--out", str(args.templates), "--set-default"])
+        if args.four_color is False:
+            media_argv.append("--two-color")
+        if args.hh_dir:
+            media_argv.extend(["--hh-dir", str(args.hh_dir)])
+        if args.no_auto_align:
+            media_argv.append("--no-auto-align")
+        raise SystemExit(train_media_main(media_argv))
 
     if args.import_folder or args.remap:
         raise SystemExit(run_import_folder(args))

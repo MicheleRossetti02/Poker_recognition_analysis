@@ -23,18 +23,35 @@ venv/bin/python live_fast.py --multi --only-on-turn
 
 ---
 
-## 2. Calibrazione a ZERO etichettatura manuale (3 modalità)
+## 2. Profili PokerStars Pre-allenati (Day-0) & Calibrazione Zero-Label
 
-1. **Importazione diretta dagli asset ufficiali di PokerStars (1 secondo, 100% pixel-esatto)**:
+Il progetto include già **due profili PokerStars reali pre-allenati** dentro `poker_vision_fast/pretrained/` (13/13 rank + 4/4 semi ciascuno, caricati automaticamente in `<0.5 ms` al primo frame):
+- `pokerstars_simple.npz` (mazzo PokerStars Simple / Mercury / Carbon Big-Index — 4 colori e 2 colori)
+- `pokerstars_classic.npz` (mazzo PokerStars Classic / Italia tradizionale)
+
+Se vuoi raffinare o creare nuovi profili **senza mai etichettare a mano una sola carta**:
+
+1. **Auto-training da Video, Live Twitch/YouTube, GIF o Repo GitHub**:
+   ```bash
+   # Da una registrazione video OBS / partita del tuo amico (.mp4, .mkv, .mov, .gif):
+   python3 live_fast.py --train-media registrazione_torneo.mp4
+   # Da una live Twitch o VOD YouTube PokerStars (richiede yt-dlp + ffmpeg):
+   python3 tools/auto_train_from_media.py --url "https://www.twitch.tv/..." --duration 90 --name twitch_ps --set-default
+   # Se nel video c'è webcam/chat, ritaglia solo l'area del tavolo con --roi x,y,w,h:
+   python3 tools/auto_train_from_media.py stream.mp4 --roi 220,40,960,680 --name stream_ps
+   # Da un repository GitHub pubblico con sprite/glifi carte:
+   python3 tools/auto_train_from_media.py --github HarperJonesGPT/PokerGPT:images --name ps_simple_gh
+   ```
+2. **Importazione diretta dagli asset ufficiali locali di PokerStars (1 secondo, 100% pixel-esatto)**:
    ```bash
    python3 tools/import_pokerstars_deck.py
    # (oppure: python3 live_fast.py --import-gx)
    ```
    Estrae i mazzi locali di PokerStars (`GX/deck`) in `~/.poker_fast_decks/<nome_mazzo>.npz`.
-2. **Auto-Calibrazione Live su tutti i tavoli aperti (mentre giochi o gioca il tuo amico)**:
+3. **Auto-Calibrazione Live su tutti i tavoli aperti (mentre giochi o gioca il tuo amico)**:
    - Attiva su PokerStars **Mazzo a 4 colori** e **Salva cronologia mani**.
-   - Ogni tavolo aperto invia le mani concluse (instradate per `tournament_id` / `table_name`, zero contaminazione tra tavoli) a `LiveAutoCalibrator`, che impara automaticamente tutti i 13 rank + le cifre stack in ~15–25 mani.
-3. **Importazione di una cartella di screenshot grezzi non etichettati**:
+   - Alla prima mano conclusa di ogni rank, i profili pre-allenati vengono sostituiti automaticamente dai pixel esatti del tuo monitor (instradati per `tournament_id` / `table_name`, zero contaminazione tra tavoli).
+4. **Importazione di una cartella di screenshot grezzi non etichettati**:
    ```bash
    python3 live_fast.py --import-folder ~/Desktop/screen_poker
    # Eventuale correzione rapida di 1 cluster guardando calibration_sheet.png:

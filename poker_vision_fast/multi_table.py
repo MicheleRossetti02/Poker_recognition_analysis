@@ -256,14 +256,20 @@ class MultiTableLiveManager:
             if (
                 session.active_deck_profile == "default"
                 and len(self.deck_registry.profiles) > 1
-                and self.card_bank.calibrated_rank_count < 13
+                and self.card_bank.calibrated_rank_count == 0
             ):
                 crops = [r.crop(frame) for r in session.pipeline.layout.hero_cards]
                 pname, pbank, pscore = self.deck_registry.select_best_profile(
                     crops, rank_sub=session.pipeline.layout.rank_sub
                 )
                 if pname != "starter" and pscore >= 0.80:
-                    session.pipeline.card_reader.bank = pbank
+                    for r, mat in pbank.rank_templates.items():
+                        if self.card_bank.rank_source(r) != "calibrated":
+                            self.card_bank.set_rank_template(
+                                r, mat, source=pbank.rank_source(r), count=pbank.rank_count(r)
+                            )
+                    for s, mat in pbank.suit_templates.items():
+                        self.card_bank.set_suit_template(s, mat, source="pretrained", count=0)
                     session.active_deck_profile = pname
 
             advice = session.pipeline.process_frame(frame, bgr=False, force=force)

@@ -18,18 +18,21 @@ from typing import Iterable, Mapping, Sequence
 import numpy as np
 
 from .card_reader import (
+    DEFAULT_RANK_SUB,
     RANKS,
     SUITS,
     TemplateBank,
     _normalize_vector,
-    extract_glyph_mask,
-    trim_card_slot_to_face,
     _subcrop,
     _to_rgb,
+    card_index_region,
+    extract_glyph_mask,
+    trim_card_slot_to_face,
 )
 from .starter_templates import build_starter_card_bank
 
 DEFAULT_DECKS_DIR = Path.home() / ".poker_fast_decks"
+PRETRAINED_DECKS_DIR = Path(__file__).resolve().parent / "pretrained"
 
 
 @dataclass(frozen=True)
@@ -153,17 +156,34 @@ def merge_template_banks(
 class DeckProfileRegistry:
     """Manages multiple named deck TemplateBanks and auto-selects the best fit."""
 
-    def __init__(self, decks_dir: Path = DEFAULT_DECKS_DIR):
+    def __init__(
+        self,
+        decks_dir: Path = DEFAULT_DECKS_DIR,
+        pretrained_dir: Path | None = PRETRAINED_DECKS_DIR,
+    ):
         self.decks_dir = Path(decks_dir)
+        self.pretrained_dir = Path(pretrained_dir) if pretrained_dir is not None else None
         self.profiles: dict[str, TemplateBank] = {}
 
-    def load_all(self, include_starter: bool = True) -> dict[str, TemplateBank]:
+    def load_all(
+        self,
+        include_starter: bool = True,
+        include_pretrained: bool = True,
+    ) -> dict[str, TemplateBank]:
         self.profiles.clear()
+        # 1. Bundled pretrained PokerStars profiles (shipped with the repo)
+        if include_pretrained and self.pretrained_dir is not None and self.pretrained_dir.is_dir():
+            for path in sorted(self.pretrained_dir.glob("*.npz")):
+                bank = TemplateBank.load(path)
+                if bank is not None and bank.rank_templates:
+                    self.profiles[path.stem] = bank
+        # 2. User custom / locally calibrated profiles override bundled names if duplicated
         if self.decks_dir.exists() and self.decks_dir.is_dir():
             for path in sorted(self.decks_dir.glob("*.npz")):
                 bank = TemplateBank.load(path)
                 if bank is not None and bank.rank_templates:
                     self.profiles[path.stem] = bank
+        # 3. Synthetic starter fallback
         if include_starter and "starter" not in self.profiles:
             self.profiles["starter"] = build_starter_card_bank()
         return self.profiles
@@ -181,7 +201,7 @@ class DeckProfileRegistry:
     def select_best_profile(
         self,
         card_crops_rgb: Sequence[np.ndarray],
-        rank_sub: tuple[float, float, float, float] = (0.06, 0.06, 0.36, 0.45),
+        rank_sub: tuple[float, float, float, float] = DEFAULT_RANK_SUB,
         min_score: float = 0.72,
     ) -> tuple[str, TemplateBank, float]:
         """Score all loaded deck profiles against live card crops (<0.5 ms)."""
@@ -192,8 +212,9 @@ class DeckProfileRegistry:
         for crop in card_crops_rgb:
             if crop is None or crop.size == 0:
                 continue
-            rgb = trim_card_slot_to_face(_to_rgb(crop, bgr=False))
-            mask, _ = extract_glyph_mask(_subcrop(rgb, rank_sub))
+            face = trim_card_slot_to_face(_to_rgb(crop, bgr=False))
+            index_box = card_index_region(face)
+            mask, _ = extract_glyph_mask(_subcrop(index_box, rank_sub))
             if mask is not None:
                 masks.append(mask)
 
@@ -214,9 +235,11 @@ class DeckProfileRegistry:
                 # Reward both high NCC similarity and clean margin over runner-up
                 scores.append(sc + 0.20 * max(0.0, margin))
             avg = float(sum(scores) / len(scores))
-            # Slight tie-break bonus for calibrated profiles over generic starter
+            # Tie-break priority: locally calibrated > bundled pretrained > generic starter
             if bank.calibrated_rank_count > 0:
-                avg += 0.03
+                avg += 0.04
+            elif bank.pretrained_rank_count > 0:
+                avg += 0.02
             if avg > best_score:
                 best_score = avg
                 best_name = name
