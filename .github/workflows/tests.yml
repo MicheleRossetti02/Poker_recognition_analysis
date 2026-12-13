@@ -5,16 +5,34 @@ on:
     branches: [main]
     paths:
       - 'poker/**'
+      - 'poker_vision_fast/**'
       - 'tests/**'
       - 'play.py'
       - 'live_coach.py'
+      - 'live_fast.py'
+      - 'multi_overlay_hud.py'
+      - 'overlay_vision.py'
+      - 'coach_overlay_app.py'
+      - 'gto_engine.py'
+      - 'tools/auto_calibrate_folder.py'
+      - 'tools/import_pokerstars_deck.py'
+      - 'tools/merge_templates.py'
       - '.github/workflows/tests.yml'
   pull_request:
     paths:
       - 'poker/**'
+      - 'poker_vision_fast/**'
       - 'tests/**'
       - 'play.py'
       - 'live_coach.py'
+      - 'live_fast.py'
+      - 'multi_overlay_hud.py'
+      - 'overlay_vision.py'
+      - 'coach_overlay_app.py'
+      - 'gto_engine.py'
+      - 'tools/auto_calibrate_folder.py'
+      - 'tools/import_pokerstars_deck.py'
+      - 'tools/merge_templates.py'
   workflow_dispatch:
 
 jobs:

@@ -21,6 +21,7 @@ from queue import Queue, Empty, Full
 from ultralytics import YOLO
 from gto_engine import get_action, normalize_hand
 from live_coach import live_decision, format_suggestion
+from poker.ranges import positions_for_seat_count
 from hud_overlay import GTOOverlay
 from window_capture import WindowCapture
 from websocket_server import GameStateWebSocket, create_game_state_message
@@ -432,7 +433,10 @@ class PokerVisionPro:
         self.game_state = {
             "street": "Preflop",
             "board_count": 0,
+            "pot": 0.0,
         }
+        self.pot_previous_streets = 0.0
+        self.last_frame_shape = None
         self.prev_board_count = 0
         
         # Action tracking per street
@@ -629,6 +633,8 @@ class PokerVisionPro:
         self.hero_cards_history.append(tuple())
         self.stable_board_cards = []
         self.game_state['board_cards'] = []
+        self.pot_previous_streets = 0.0
+        self.game_state['pot'] = 0.0
         
         # Save hero stack at start of hand
         self.hero_stack_hand_start = 0.0
@@ -646,6 +652,9 @@ class PokerVisionPro:
     
     def reset_street(self):
         """Reset state for new street"""
+        # Bank pot invested on the previous street before resetting bb_street_start.
+        street_invested = sum(max(0.0, p.bb_street_start - p.bb_current) for p in self.players.values())
+        self.pot_previous_streets = round(self.pot_previous_streets + street_invested, 2)
         # Preflop starts from BB baseline; postflop starts from 0.
         if self.game_state.get('street') == "Preflop":
             self.high_bet_current_street = 1.0
@@ -1173,6 +1182,7 @@ class PokerVisionPro:
 
         # Board + hero detection (single pass + temporal filters)
         h, w = frame.shape[:2]
+        self.last_frame_shape = (h, w)
         center = (w / 2, h / 2)
         board_candidates = {}
         hero_candidates = {}
@@ -1180,8 +1190,11 @@ class PokerVisionPro:
 
         for box in results.boxes:
             cls = int(box.cls[0])
-            name = results.names[cls]
-            if len(name) != 2 and name not in ['Tc', 'Th', 'Ts', 'Td']:
+            raw_name = str(results.names[cls]).strip()
+            if len(raw_name) != 2:
+                continue
+            name = f"{raw_name[0].upper()}{raw_name[1].lower()}"
+            if name[0] not in "23456789TJQKA" or name[1] not in "cdhs":
                 continue
 
             conf = float(box.conf[0])
@@ -1273,6 +1286,15 @@ class PokerVisionPro:
         )[:2]
 
         if len(self.stable_hero_cards) >= 2:
+            if (
+                board_cards == 0
+                and self.last_confirmed_hero_cards
+                and self._canonical_card_tuple(self.stable_hero_cards)
+                != self._canonical_card_tuple(self.last_confirmed_hero_cards)
+            ):
+                new_stable = list(self.stable_hero_cards)
+                self.reset_hand()
+                self.stable_hero_cards = new_stable
             self.hero_cards = list(self.stable_hero_cards)
             self.hero_hand = normalize_hand(self.hero_cards[0], self.hero_cards[1])
             if (
@@ -1615,13 +1637,12 @@ class PokerVisionPro:
 
             current_players.append(player)
 
-        self.game_state['pot'] = round(
-            sum(max(0.0, p.bb_street_start - p.bb_current) for p in current_players), 2
-        )
+        street_pot = sum(max(0.0, p.bb_street_start - p.bb_current) for p in self.players.values())
+        self.game_state['pot'] = round(self.pot_previous_streets + street_pot, 2)
 
         if dealer_idx != -1:
             n = len(current_players)
-            positions = ['BTN', 'SB', 'BB', 'UTG', 'MP', 'CO', 'UTG+1', 'UTG+2']
+            positions = positions_for_seat_count(n)
             for i, player in enumerate(current_players):
                 offset = (i - dealer_idx) % n
                 player.position = positions[offset] if offset < len(positions) else f"Pos{offset}"
@@ -1825,7 +1846,16 @@ class PokerVisionPro:
                 w = x2 - x
                 h = y2 - y
                 if self.hud.window_bounds is not None:
-                    draw_x, draw_y = int(x), int(y)
+                    sx = 1.0
+                    sy = 1.0
+                    if self.last_frame_shape and self.hud.width() > 0 and self.hud.height() > 0:
+                        fh, fw = self.last_frame_shape
+                        if fw > 0 and fh > 0:
+                            sx = self.hud.width() / float(fw)
+                            sy = self.hud.height() / float(fh)
+                    draw_x, draw_y = int(round(x * sx)), int(round(y * sy))
+                    w = w * sx
+                    h = h * sy
                 else:
                     x_screen, y_screen = self.window_capture.map_roi_to_screen(x, y)
                     draw_x, draw_y = int(x_screen), int(y_screen)

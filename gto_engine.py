@@ -116,11 +116,11 @@ def normalize_hand(card1, card2):
     ranks = {'A': 14, 'K': 13, 'Q': 12, 'J': 11, 'T': 10, '9': 9, '8': 8, '7': 7, '6': 6, '5': 5, '4': 4, '3': 3, '2': 2}
     rank_reverse = {v: k for k, v in ranks.items()}
     
-    if len(card1) < 2 or len(card2) < 2:
+    if not card1 or not card2 or len(card1) < 2 or len(card2) < 2:
         return None
     
-    r1, s1 = card1[0], card1[1]
-    r2, s2 = card2[0], card2[1]
+    r1, s1 = card1[0].upper(), card1[1].lower()
+    r2, s2 = card2[0].upper(), card2[1].lower()
     
     if r1 not in ranks or r2 not in ranks:
         return None

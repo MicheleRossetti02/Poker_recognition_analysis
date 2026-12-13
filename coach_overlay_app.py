@@ -296,6 +296,8 @@ def compute_overlay_advice(spot: OverlaySpot) -> dict[str, object]:
     if len(board) != expected_board:
         raise ValueError(f"{street}: servono {expected_board} carte board")
 
+    import poker.engine as _engine
+
     to_call = max(0.0, float(spot.to_call_bb))
     situation = Situation(
         hole=hole,
@@ -309,13 +311,19 @@ def compute_overlay_advice(spot: OverlaySpot) -> dict[str, object]:
         num_opponents=max(1, int(spot.opponents)),
         facing_raise=to_call > 0,
     )
-    decision = decide(situation)
+    prev_fast = _engine.USE_FAST_EQUITY
+    try:
+        _engine.USE_FAST_EQUITY = True
+        decision = decide(situation)
+    finally:
+        _engine.USE_FAST_EQUITY = prev_fast
     insights = coach_insights(
         hole,
         board,
         opponents=max(1, int(spot.opponents)),
         facing_raise=to_call > 0,
-        iterations=180,
+        iterations=350,
+        fast=True,
     )
     return {
         "label": decision.label(),
@@ -396,6 +404,149 @@ def format_compact_hud(
         f"{label} · {eq} · {conf}\n"
         f"Hero {hero} | Board {board} | {spot.street} {spot.position} | {outs} | {source}"
     )
+
+
+_FAST_VISION_CACHE: dict[str, object] = {}
+
+
+def fast_vision_available() -> bool:
+    """Return True if deterministic Piano B vision (`poker_vision_fast`) is importable."""
+    try:
+        import poker_vision_fast  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _save_fast_roi_debug(frame_rgb, layout, out_path: Path) -> bool:
+    try:
+        from PIL import Image, ImageDraw
+    except Exception:
+        return False
+    try:
+        img = Image.fromarray(frame_rgb)
+        draw = ImageDraw.Draw(img)
+        h, w = frame_rgb.shape[:2]
+
+        def _box(roi, color, label):
+            x1, y1, x2, y2 = roi.to_pixels(w, h)
+            draw.rectangle([x1, y1, x2, y2], outline=color, width=2)
+            draw.text((x1 + 2, max(0, y1 - 12)), label, fill=color)
+
+        for i, r in enumerate(layout.hero_cards):
+            _box(r, (80, 235, 110), f"H{i + 1}")
+        for i, r in enumerate(layout.board_cards):
+            _box(r, (80, 180, 255), f"B{i + 1}")
+        _box(layout.pot_roi, (255, 215, 70), "POT")
+        _box(layout.hero_stack_roi, (255, 165, 70), "STACK")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        img.save(str(out_path))
+        return True
+    except Exception:
+        return False
+
+
+def infer_table_state_fast(
+    image_path: str | Path,
+    debug_dir: Path | None = None,
+) -> dict[str, object]:
+    """Run deterministic Piano B (<10ms, zero-torch) inference on a single screenshot."""
+    import numpy as np
+    from PIL import Image
+
+    from poker_vision_fast.card_reader import DEFAULT_TEMPLATE_PATH
+    from poker_vision_fast.digit_reader import DEFAULT_DIGIT_TEMPLATE_PATH, FastNumericReader
+    from poker_vision_fast.layout import DEFAULT_LAYOUT_PATH, TableLayout, default_pokerstars_layout
+    from poker_vision_fast.pipeline import FastLivePipeline
+    from poker_vision_fast.starter_templates import (
+        load_or_build_card_bank,
+        load_or_build_digit_bank,
+    )
+
+    frame = np.asarray(Image.open(str(image_path)).convert("RGB"), dtype=np.uint8)
+    bank = _FAST_VISION_CACHE.get("card_bank")
+    if bank is None:
+        bank = load_or_build_card_bank(DEFAULT_TEMPLATE_PATH)
+        _FAST_VISION_CACHE["card_bank"] = bank
+    digits = _FAST_VISION_CACHE.get("digit_bank")
+    if digits is None:
+        digits = load_or_build_digit_bank(DEFAULT_DIGIT_TEMPLATE_PATH)
+        _FAST_VISION_CACHE["digit_bank"] = digits
+
+    layout = TableLayout.load(DEFAULT_LAYOUT_PATH) or default_pokerstars_layout(four_color_deck=True)
+    pipe = FastLivePipeline(
+        layout=layout,
+        template_bank=bank,  # type: ignore[arg-type]
+        numeric_reader=FastNumericReader(digit_bank=digits, use_apple_vision=True),  # type: ignore[arg-type]
+        auto_align=True,
+        auto_calibrate=False,
+    )
+    advice = pipe.process_frame(frame, bgr=False, force=True)
+    # Starter templates cap confidence at 0.89 (< instant_conf 0.93) and confirm on frame 2.
+    if advice.status in ("NO_HAND", "LOW_CONFIDENCE"):
+        advice = pipe.process_frame(frame, bgr=False, force=True)
+
+    hero_cards = list(advice.hero_cards)
+    board_cards = list(advice.board_cards)
+    actionable = len(hero_cards) == 2 and len(board_cards) in (0, 3, 4, 5) and advice.status in ("READY", "PREVIEW")
+    pot_bb = round(float(pipe._last_pot[0]), 2) if pipe._last_pot[0] is not None else None
+    hero_stack_bb = round(float(pipe._last_stack), 2) if pipe._last_stack is not None else None
+    position = advice.position if pipe._last_dealer[0] is not None else None
+    to_call_bb = round(float(advice.to_call_bb), 2) if advice.hero_turn else None
+
+    hero_s = " ".join(hero_cards) or "--"
+    board_s = " ".join(board_cards) or "-"
+    status_s = "OK" if actionable else "DA VERIFICARE"
+    extras = []
+    if position:
+        extras.append(position)
+    if pot_bb is not None:
+        extras.append(f"pot {pot_bb:.1f}bb")
+    if hero_stack_bb is not None:
+        extras.append(f"stack {hero_stack_bb:.1f}bb")
+    extra_str = (" | " + " · ".join(extras)) if extras else ""
+    summary = (
+        f"{status_s}: Hero {hero_s} | Board {board_s}{extra_str} | "
+        f"conf {advice.vision_confidence:.2f} [{advice.confidence_tier}] ({advice.latency_ms:.1f}ms)"
+    )
+
+    h, w = frame.shape[:2]
+    hero_dets = [
+        {"name": c, "conf": round(r.confidence, 4), "box": list(roi.to_pixels(w, h))}
+        for c, r, roi in zip(hero_cards, pipe._last_hero_reads, pipe.layout.hero_cards)
+    ]
+    board_dets = [
+        {"name": r.card, "conf": round(r.confidence, 4), "box": list(roi.to_pixels(w, h))}
+        for r, roi in zip(pipe._last_board_reads, pipe.layout.board_cards)
+        if r.valid and r.card
+    ]
+
+    state: dict[str, object] = {
+        "image": str(image_path),
+        "engine": "fast_piano_b",
+        "hero_cards": hero_cards,
+        "board_cards": board_cards,
+        "street": advice.street,
+        "confidence": round(float(advice.vision_confidence), 3),
+        "confidence_tier": advice.confidence_tier,
+        "pot_bb": pot_bb,
+        "hero_stack_bb": hero_stack_bb,
+        "position": position,
+        "to_call_bb": to_call_bb,
+        "actionable": actionable,
+        "summary": summary,
+        "latency_ms": advice.latency_ms,
+        "detections": hero_dets + board_dets,
+        "raw_detections": hero_dets + board_dets,
+        "hero_detections": hero_dets,
+        "board_detections": board_dets,
+        "zones": {},
+    }
+    if debug_dir is not None:
+        annotated = Path(debug_dir) / "annotated_latest.png"
+        if _save_fast_roi_debug(frame, pipe.layout, annotated):
+            state["annotated_image"] = str(annotated)
+    return state
 
 
 def run_app():
@@ -483,17 +634,36 @@ def run_app():
     class VisionReadWorker(QObject):
         finished = pyqtSignal(object, str)
 
-        def __init__(self, image_path, debug_dir, zones=None):
+        def __init__(self, image_path, debug_dir, zones=None, logical_size=None, fast_mode=True):
             super().__init__()
             self.image_path = image_path
             self.debug_dir = Path(debug_dir)
             self.zones = zones or {}
+            self.logical_size = logical_size
+            self.fast_mode = bool(fast_mode)
 
         def run(self):
+            fast_state = None
+            if self.fast_mode:
+                try:
+                    fast_state = infer_table_state_fast(self.image_path, debug_dir=self.debug_dir)
+                    if fast_state.get("actionable"):
+                        self.finished.emit(
+                            fast_state,
+                            "Lettura carte (Fast Piano B): " + str(fast_state.get("summary", "")),
+                        )
+                        return
+                except Exception:
+                    fast_state = None
+
             try:
                 from overlay_vision import infer_table_state, save_annotated_image, vision_is_actionable, vision_summary
 
-                state = infer_table_state(self.image_path, zones=self.zones)
+                state = infer_table_state(
+                    self.image_path,
+                    zones=self.zones,
+                    logical_size=self.logical_size,
+                )
                 self.debug_dir.mkdir(parents=True, exist_ok=True)
                 annotated = self.debug_dir / "annotated_latest.png"
                 if save_annotated_image(self.image_path, state, annotated):
@@ -514,11 +684,23 @@ def run_app():
                 message = "Lettura carte: " + vision_summary(state)
                 self.finished.emit(state, message)
             except ModuleNotFoundError as exc:
+                if fast_state is not None:
+                    self.finished.emit(
+                        fast_state,
+                        "Lettura carte (Fast Piano B): " + str(fast_state.get("summary", "")),
+                    )
+                    return
                 self.finished.emit(
                     {},
                     f"Lettura carte non disponibile: manca dipendenza {exc.name}. Apri con venv/overlay vision.",
                 )
             except Exception as exc:
+                if fast_state is not None:
+                    self.finished.emit(
+                        fast_state,
+                        "Lettura carte (Fast Piano B): " + str(fast_state.get("summary", "")),
+                    )
+                    return
                 self.finished.emit({}, f"Lettura carte fallita: {exc}")
 
     def virtual_screen_geometry():
@@ -657,6 +839,10 @@ def run_app():
             self.include_overlay.setChecked(False)
             self.auto_read_cards = QCheckBox("Lettura carte")
             self.auto_read_cards.setChecked(True)
+            _fast_ok = fast_vision_available()
+            self.fast_vision_mode = QCheckBox("Fast Vision (Piano B, <10ms)")
+            self.fast_vision_mode.setChecked(_fast_ok)
+            self.fast_vision_mode.setEnabled(_fast_ok)
 
             for widget in (
                 self.hero,
@@ -712,7 +898,11 @@ def run_app():
             capture_form.addWidget(self.capture_auto_label, 2, 0)
             capture_form.addWidget(self.capture_interval, 2, 1)
             capture_form.addWidget(self.include_overlay, 2, 2, 1, 2)
-            capture_form.addWidget(self.auto_read_cards, 3, 2, 1, 2)
+            vision_checks = QHBoxLayout()
+            vision_checks.setContentsMargins(0, 0, 0, 0)
+            vision_checks.addWidget(self.auto_read_cards)
+            vision_checks.addWidget(self.fast_vision_mode)
+            capture_form.addLayout(vision_checks, 3, 0, 1, 4)
             self.window_combo = QComboBox()
             self.window_combo.setMinimumWidth(260)
             self.window_combo.addItem("Lista non aggiornata: premi Aggiorna finestre o Seleziona area")
@@ -1387,11 +1577,14 @@ def run_app():
             self.quick_read_btn.setText("Leggo...")
             self.set_progress(True, "Lettura carte in corso...")
             self.estimated.setText("Lettura carte in corso...")
+            region = self.active_region()
             self.vision_thread = QThread(self)
             self.vision_worker = VisionReadWorker(
                 str(image_path),
                 str(self.capture_session / "vision_debug"),
                 self.vision_zones_for_model(),
+                logical_size=(region.width, region.height),
+                fast_mode=self.fast_vision_mode.isChecked(),
             )
             self.vision_worker.moveToThread(self.vision_thread)
             self.vision_thread.started.connect(self.vision_worker.run)
@@ -1432,15 +1625,50 @@ def run_app():
                 self.hero.setText(" ".join(hero_cards))
                 updates.append("hero")
 
-            if len(board_cards) in (0, 3, 4, 5):
+            # Only reset board to preflop (0 cards) if hero cards were reliably read;
+            # prevents wiping valid board state on a single missed/occluded frame.
+            if len(board_cards) in (3, 4, 5) or (len(board_cards) == 0 and len(hero_cards) == 2):
                 self.board.setText(" ".join(board_cards))
                 self.street.setCurrentText(
                     {0: "preflop", 3: "flop", 4: "turn", 5: "river"}[len(board_cards)]
                 )
                 updates.append("board")
 
+            if state.get("pot_bb") is not None:
+                try:
+                    pot_val = float(state["pot_bb"])
+                    if pot_val >= 0.0:
+                        self.pot.setValue(pot_val)
+                        updates.append("pot")
+                except (TypeError, ValueError):
+                    pass
+
+            if state.get("hero_stack_bb") is not None:
+                try:
+                    stack_val = float(state["hero_stack_bb"])
+                    if stack_val >= 1.0:
+                        self.stack.setValue(stack_val)
+                        updates.append("stack")
+                except (TypeError, ValueError):
+                    pass
+
+            if state.get("position") in POSITIONS:
+                self.position.setCurrentText(str(state["position"]))
+                updates.append("pos")
+
+            raw_to_call = state.get("to_call_bb") if state.get("to_call_bb") is not None else state.get("to_call")
+            if raw_to_call is not None:
+                try:
+                    tc_val = float(raw_to_call)
+                    if tc_val >= 0.0:
+                        self.to_call.setValue(tc_val)
+                        updates.append("call")
+                except (TypeError, ValueError):
+                    pass
+
             conf = state.get("confidence", 0.0)
-            self.readout_source = f"visione area conf {float(conf):.2f}"
+            engine_tag = "fast Piano B" if state.get("engine") == "fast_piano_b" else "visione area"
+            self.readout_source = f"{engine_tag} conf {float(conf):.2f}"
             if updates:
                 self.calculate()
                 debug_path = state.get("annotated_image") or ""
@@ -1470,8 +1698,8 @@ def run_app():
         def capture_screen(self, mode):
             success = False
             hidden = False
+            saved_path = None
             try:
-                self.calculate()
                 region = self.active_region()
                 if mode == "auto":
                     region.source = f"auto: {region.source}"
@@ -1495,6 +1723,7 @@ def run_app():
                 if not pixmap.save(str(path), "PNG"):
                     self.capture_status.setText(f"Salvataggio fallito: {path}")
                     return False
+                saved_path = path
                 record = capture_metadata(
                     filename,
                     region,
@@ -1516,8 +1745,9 @@ def run_app():
                 if hidden:
                     self.show()
                     self.raise_()
-            if success and self.auto_read_cards.isChecked():
-                self.read_table_from_area()
+            # Reuse the screenshot already captured instead of hiding/grabbing a second time.
+            if success and saved_path is not None and self.auto_read_cards.isChecked():
+                self.start_vision_read(saved_path)
             return success
 
         def auto_capture_tick(self):

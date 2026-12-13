@@ -74,9 +74,13 @@ def main():
                  "PyQt6, numpy")
     o = make_app("Poker Coach Overlay", "overlay", "coach_overlay_app.py", "",
                  "PyQt6")
+    f = make_app("Poker Coach Fast Live", "fast_live", "live_fast.py", "",
+                 "PyQt6, numpy")
+    m = make_app("Poker Coach Multi-Table", "multi_hud", "multi_overlay_hud.py", "",
+                 "PyQt6, numpy")
     b = make_app("Poker Coach Live", "coach", "main_poker_vision_gto.py", "",
                  "torch, ultralytics, PyQt6")
-    print(f"Created:\n  {a}\n  {o}\n  {b}")
+    print(f"Created:\n  {a}\n  {o}\n  {f}\n  {m}\n  {b}")
     print("\nDrag them to /Applications or the Dock.")
     print("First launch: right-click the app -> Open (unsigned).")
 

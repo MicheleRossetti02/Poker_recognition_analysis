@@ -88,29 +88,38 @@ def classify_card_detections(
     height: int,
     conf: float = 0.30,
     zones: Mapping[str, Mapping[str, object]] | None = None,
+    logical_size: tuple[float, float] | None = None,
 ) -> dict[str, object]:
     """Split detected card boxes into hero and board candidates.
 
     The selected area usually contains the whole poker table.  Hero cards are
     expected low and near the horizontal center; board cards are expected around
-    the center band and sorted left-to-right.
+    the center band and sorted left-to-right.  When ``logical_size`` is given
+    (e.g. Qt logical points on a macOS Retina 2x display), pixel-based zones
+    are scaled automatically to match the captured image dimensions.
     """
     w = max(1, int(width))
     h = max(1, int(height))
+    min_box_w = w * 0.022
+    min_box_h = h * 0.025
     cards = [
         det for det in (_coerce_detection(raw) for raw in detections)
-        if det is not None and det.conf >= conf
+        if det is not None
+        and det.conf >= conf
+        and (det.x2 - det.x1) >= min_box_w
+        and (det.y2 - det.y1) >= min_box_h
     ]
 
-    hero_zone = _zone_tuple((zones or {}).get("hero"))
-    board_zone = _zone_tuple((zones or {}).get("board"))
+    sx, sy = _zone_scale_factors(w, h, logical_size)
+    hero_zone = _zone_tuple((zones or {}).get("hero"), w, h, sx, sy)
+    board_zone = _zone_tuple((zones or {}).get("board"), w, h, sx, sy)
     hero_pool = _cards_in_zone(cards, hero_zone) if hero_zone else [
         det for det in cards
-        if det.cy >= h * 0.56 and w * 0.24 <= det.cx <= w * 0.76
+        if det.cy >= h * 0.58 and w * 0.24 <= det.cx <= w * 0.76
     ]
     board_pool = _cards_in_zone(cards, board_zone) if board_zone else [
         det for det in cards
-        if h * 0.28 <= det.cy <= h * 0.66 and w * 0.18 <= det.cx <= w * 0.82
+        if h * 0.28 <= det.cy < h * 0.58 and w * 0.18 <= det.cx <= w * 0.82
     ]
 
     hero = sorted(_best_unique(hero_pool), key=lambda det: (-det.cy, -det.conf, det.cx))[:2]
@@ -141,19 +150,45 @@ def classify_card_detections(
     }
 
 
-def _zone_tuple(zone: Mapping[str, object] | None) -> tuple[float, float, float, float] | None:
+def _zone_scale_factors(
+    width: int,
+    height: int,
+    logical_size: tuple[float, float] | None,
+) -> tuple[float, float]:
+    if not logical_size or len(logical_size) != 2:
+        return 1.0, 1.0
+    lw, lh = float(logical_size[0] or 0.0), float(logical_size[1] or 0.0)
+    if lw <= 0 or lh <= 0:
+        return 1.0, 1.0
+    return width / lw, height / lh
+
+
+def _zone_tuple(
+    zone: Mapping[str, object] | None,
+    width: int = 1,
+    height: int = 1,
+    sx: float = 1.0,
+    sy: float = 1.0,
+) -> tuple[float, float, float, float] | None:
     if not isinstance(zone, Mapping):
         return None
     try:
         x = float(zone["x"])
         y = float(zone["y"])
-        width = float(zone["width"])
-        height = float(zone["height"])
+        zw = float(zone["width"])
+        zh = float(zone["height"])
     except (KeyError, TypeError, ValueError):
         return None
-    if width <= 0 or height <= 0:
+    if zw <= 0 or zh <= 0:
         return None
-    return x, y, x + width, y + height
+    # Support normalized 0..1 coordinates automatically.
+    if 0.0 <= x <= 1.0 and 0.0 <= y <= 1.0 and zw <= 1.0 and zh <= 1.0:
+        x1, y1 = x * width, y * height
+        x2, y2 = (x + zw) * width, (y + zh) * height
+    else:
+        x1, y1 = x * sx, y * sy
+        x2, y2 = (x + zw) * sx, (y + zh) * sy
+    return x1, y1, x2, y2
 
 
 def _zone_dict(zone: tuple[float, float, float, float] | None) -> dict[str, object] | None:
@@ -284,6 +319,7 @@ def infer_table_state(
     conf: float = 0.12,
     classify_conf: float = 0.30,
     zones: Mapping[str, Mapping[str, object]] | None = None,
+    logical_size: tuple[float, float] | None = None,
 ) -> dict[str, object]:
     model_path = Path(model_path)
     if not model_path.exists():
@@ -305,7 +341,9 @@ def infer_table_state(
         })
 
     height, width = result.orig_shape[:2]
-    out = classify_card_detections(detections, width, height, conf=classify_conf, zones=zones)
+    out = classify_card_detections(
+        detections, width, height, conf=classify_conf, zones=zones, logical_size=logical_size
+    )
     out["raw_detections"] = [
         {
             "name": det["name"],
